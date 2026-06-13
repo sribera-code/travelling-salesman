@@ -7,20 +7,22 @@ minimisant la distance euclidienne totale (N ≤ 300, ≤ 5 s).
 ## Structure
 
 ```
-src/solver.hpp           Coeur partagé : Instance, constructions, 2-opt/Or-opt, dispatcher solve()
-src/strategies/          Une métaheuristique par fichier (incluses par solver.hpp)
-  ils.hpp                Iterated Local Search + double-bridge (stratégie par défaut)
-  sa.hpp                 Recuit simulé
-  advanced.hpp           Moteur avancé adv0..adv8 (Delaunay + regret-3 + 3-opt + recuit)
-src/main.cpp             Harnais local : choix de stratégie, budget temps, stats
-src/codingame_main.cpp   Main minimal pour CodinGame (ILS, budget 4,3 s)
-codingame/solution.cpp   Fichier UNIQUE généré, à coller dans l'éditeur CodinGame
-scripts/build.ps1        Compile build/tsp.exe (+ vérifie le bundle)
-scripts/gen.ps1          Génère une instance aléatoire
-scripts/bench.ps1        Compare les stratégies sur tests/*.txt (instances figées)
-scripts/stress.ps1       Compare sur N instances aléatoires (agrégat progressif + barre), vérifie le temps réel
-scripts/bundle.ps1       Régénère codingame/solution.cpp (inline récursif des #include locaux)
-tests/                   Instances de test (exemple du puzzle + aléatoires)
+src/solver.hpp                  Coeur partagé : Instance, constructions, 2-opt/Or-opt, dispatcher solve()
+src/strategies/                 Une métaheuristique par fichier (incluses par solver.hpp)
+  ils.hpp                       Iterated Local Search + double-bridge (repli du harnais local)
+  sa.hpp                        Recuit simulé
+  advanced_original.hpp         Moteur adv0..adv8 — PORT FIDÈLE de temp/original.cpp (baseline figée)
+  advanced_corrected.hpp        Moteur advc0..advc8 (original + optis : DLB, float) + advs0..advs6 (sweep)
+src/main.cpp                    Harnais local : choix de stratégie, budget temps, stats
+src/codingame_main.cpp          Main minimal pour CodinGame (advc6, budget 4,3 s)
+codingame/solution.cpp          Fichier UNIQUE généré, à coller dans l'éditeur CodinGame
+scripts/build.ps1               Compile build/tsp.exe + solution.exe (vérif bundle) ; libère les exe verrouillés
+scripts/gen.ps1                 Génère une instance aléatoire
+scripts/bench.ps1               Compare les stratégies sur tests/*.txt (instances figées)
+scripts/stress.ps1              Compare sur N instances aléatoires (agrégat progressif + barre), vérifie le temps réel
+scripts/sweep.ps1               Sweep de paramètres : adv6 vs advs0..advs6 (réglage du moteur avancé)
+scripts/bundle.ps1              Régénère codingame/solution.cpp (inline récursif des #include locaux)
+tests/                          Instances de test (exemple du puzzle + aléatoires)
 ```
 
 ## Ajouter une stratégie
@@ -43,8 +45,10 @@ tests/                   Instances de test (exemple du puzzle + aléatoires)
 | `greedy2opt` | `greedy` + 2-opt                                                   |
 | `local`      | Meilleure construction + 2-opt + Or-opt (segments de 1 à 3 villes) |
 | `sa`         | Recuit simulé (mouvements 2-opt, refroidissement géométrique)      |
-| `ils`        | **Iterated Local Search** : optimum local → double-bridge → ré-optimisation. Stratégie par défaut et celle du bundle CodinGame. |
-| `adv0`–`adv8`| **Moteur avancé** (`src/strategies/advanced.hpp`) : enveloppe convexe → insertion regret-3 → alternance 3-opt (voisins via triangulation de Delaunay) + recuit. Les variantes diffèrent par leur planning de température / redémarrages ; `adv8` utilise du 2-opt. `adv6` est la variante de production. |
+| `ils`        | **Iterated Local Search** : optimum local → double-bridge → ré-optimisation. Stratégie de repli par défaut du harnais local. |
+| `adv0`–`adv8` | **Moteur avancé** (`advanced_original.hpp`, port fidèle) : enveloppe convexe → insertion regret-3 → alternance 3-opt (voisins via triangulation de Delaunay) + recuit. Les variantes diffèrent par leur planning de température / redémarrages ; `adv8` utilise du 2-opt. `adv6` est la variante de production. **Baseline figée** pour comparer. |
+| `advc0`–`advc8` | **Moteur corrigé** (`advanced_corrected.hpp`) : même algo que `adv*` + 3 optis — (1) précalcul mort retiré, (3) don't-look bits dans le 3-opt, (4) matrice de distances en `float`. Quasi à égalité avec `adv*` à plein budget, plus régulier sur le pire cas. **`advc6` est la stratégie du bundle CodinGame** (basculée depuis `ils` après le sweep). |
+| `advs0`–`advs6` | **Sweep de paramètres** (expérimental, hors `--list`) : moteur `advc` + planning `adv6`, un paramètre scalaire varié par variante (voir `sweep_table` dans `advanced_corrected.hpp`). Lancé par `scripts\sweep.ps1`. |
 
 Benchmark indicatif (budget 4,3 s, écart moyen sur N=300 aléatoires) : les
 `adv*` mènent (~0,05–0,10 %), `ils` suit de près (~0,15 %), `sa` à ~0,8 %,
@@ -116,9 +120,61 @@ winget install -e --id BrechtSanders.WinLibs.POSIX.UCRT --source winget
 WinGet/WinLibs). Un `CMakeLists.txt` est fourni pour les IDE, mais n'est pas
 nécessaire.
 
-## Pistes d'amélioration
+### Alignement avec CodinGame
 
-- Listes de voisins candidats (K plus proches) + don't-look bits pour accélérer
-  le 2-opt → plus d'itérations ILS dans le budget.
-- Or-2opt combinés en une seule passe ; segments Or-opt plus longs.
-- Lin-Kernighan (3-opt séquentiel) pour gratter les derniers pourcents.
+CodinGame compile en **g++ 11.2, mode C++20**, et **ne passe pas `-O2`/`-O3`**
+par défaut : l'optimisation est forcée depuis le code par le
+`#pragma GCC optimize("O3", "unroll-loops")` en tête de `codingame_main.cpp`
+(donc du bundle). Sans ce pragma, le bundle tournerait non optimisé sur
+CodinGame → beaucoup moins d'itérations dans le budget.
+
+Pour refléter fidèlement CodinGame, `build.ps1` compile `solution.exe` (la vérif
+du bundle) avec `-g -std=gnu++20 -Werror=return-type -pthread` **sans `-O2`**
+(l'opti vient du pragma), tandis que `tsp.exe` (le harnais de benchmark) reste en
+`-O2 -std=c++20 -Wall -Wextra` — c'est notre labo local, intentionnellement
+optimisé et vérifié. Le g++ local (≥ 13) est plus récent que celui de CodinGame
+(11.2) ; les benchmarks restent donc indicatifs.
+
+## Journal des décisions & expériences
+
+Conclusions **mesurées** sur N=300 (budget CodinGame), à ne pas refaire à
+l'aveugle. Le détail technique vit dans l'en-tête de
+`src/strategies/advanced_corrected.hpp` (pour rester près du code concerné).
+
+- **Or-opt : déjà couvert, non ajouté.** Les types 4/5/6 de `apply_tour2`
+  (relocation d'un segment contigu, avec/sans inversion) *sont* des mouvements
+  Or-opt, déjà énumérés à chaque pas par le 3-opt. Une passe Or-opt explicite
+  serait redondante.
+- **float vs double : hybride retenu (on ne passe PAS tout en float).** La
+  matrice de distances reste en `float` (empreinte cache ÷2 → plus
+  d'itérations/s dans les boucles chaudes), mais tout calcul de gain/longueur
+  reste en `double` (promotion avant soustraction) — sinon cancellation
+  catastrophique sur les critères de gain (différences de distances quasi
+  égales), amplifiée par les mouvements enchaînés.
+- **α-nearness (MST) : testée, négative, retirée.** Trier les candidats par
+  α(i,j)=c(i,j)−β(i,j) au lieu de (distance-graphe Delaunay, euclidienne) est
+  **légèrement négatif** à 1,2 s (baseline 20 victoires / 10 sur 30 instances) et
+  neutre à plein budget. Raison : pour N≤300 euclidien, MST ⊆ Delaunay → les
+  bonnes arêtes sont *déjà* dans les 64 candidats Delaunay ; réordonner n'ajoute
+  rien et perturbe l'échantillonnage du recuit réglé sur l'ordre Delaunay. **Le
+  moteur n'est pas limité par la qualité des candidats.**
+- **Lin-Kernighan : non implémenté (volontaire).** Le levier « qualité des
+  candidats » (au-dessus de LK en théorie) ne paie pas ici, et le moteur converge
+  déjà (~0,05 % d'écart à 4,3 s). Greffer un LK (500+ lignes, fort risque de
+  régression) pour un gain attendu < 0,1 % est un mauvais rapport. Le levier
+  restant est le **réglage** des paramètres → `sweep.ps1`.
+
+## Itérer
+
+1. Modifier une stratégie (`src/strategies/*.hpp`) ou ses paramètres
+   (`sweep_table` dans `advanced_corrected.hpp`). Laisser `advanced_original.hpp`
+   **figée** (c'est la baseline de comparaison).
+2. `.\scripts\build.ps1` — compile `tsp.exe` (lab local, `-O2 -Wall -Wextra`) et
+   `solution.exe` (vérif bundle, options alignées CodinGame) ; libère
+   automatiquement les `build\*.exe` encore verrouillés.
+3. Mesurer au budget 4,3 s sur ≥ 30 instances aléatoires :
+   `.\scripts\sweep.ps1` (réglage du moteur avancé) ou
+   `.\scripts\stress.ps1 -Strategies …` (comparaison libre). Vérifier `Invalid`
+   et `Overtime` à **0**.
+4. Si gain confirmé et changement de la stratégie du bundle :
+   `.\scripts\bundle.ps1` puis re-`build.ps1`, et coller `codingame/solution.cpp`.

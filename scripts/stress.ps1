@@ -107,6 +107,16 @@ New-Item -ItemType Directory -Force $tmpDir | Out-Null
 
 Write-Host "Stress : $Count instances de N=$N, budget $TimeMs ms (limite $LimitMs ms), strategies: $($Strategies -join ', ')" -ForegroundColor Cyan
 
+# Run d'echauffement JETE (hors mesure) : la 1ere execution d'un exe fraichement
+# compile paie le scan antivirus + chargement disque a froid (~1 s sous Windows),
+# ce qui gonflait WallMs du 1er run reel et pouvait declencher un faux Overtime.
+# On l'absorbe ici avec une strategie instantanee.
+$warm = Join-Path $tmpDir "warmup.txt"
+New-Instance $N ($BaseSeed - 1) $warm
+cmd /c "`"$Exe`" --strategy nn --time 1 < `"$warm`" > nul 2>&1"
+Remove-Item $warm -Force -ErrorAction SilentlyContinue
+Write-Host "(echauffement effectue)" -ForegroundColor DarkGray
+
 $results = New-Object System.Collections.Generic.List[object]
 $totalRuns = $Count * $Strategies.Count
 $run = 0
@@ -129,9 +139,14 @@ try {
             $sw.Stop()
             $wallMs = $sw.Elapsed.TotalMilliseconds
 
-            $tour  = (Get-Content $outFile -Raw).Trim()
-            $stats = (Get-Content $errFile -Raw).Trim()
+            # Get-Content -Raw renvoie $null sur un fichier vide (pas ''), donc on
+            # garde-fou : un run sans sortie (solveur plante) -> tournee invalide,
+            # comptee et listee dans les alertes, sans interrompre tout le stress.
+            $tourRaw  = Get-Content $outFile -Raw
+            $statsRaw = Get-Content $errFile -Raw
             Remove-Item $outFile, $errFile -Force
+            $tour  = if ($null -ne $tourRaw)  { $tourRaw.Trim() }  else { '' }
+            $stats = if ($null -ne $statsRaw) { $statsRaw.Trim() } else { '' }
 
             $valid = Test-TourValid $tour $N
             $parts = $stats -split ';'

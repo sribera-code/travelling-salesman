@@ -1,39 +1,61 @@
 #pragma once
 // =============================================================================
-// Strategies "advanced" (adv0..adv8) : moteur autonome bien plus pousse que le
-// coeur de solver.hpp. Pipeline : enveloppe convexe -> insertion regret-3 ->
-// alternance recherche locale 3-opt (listes de voisins issues d'une
-// triangulation de Delaunay) + recuit simule. Les variantes ne different que
-// par leur planning de temperature / nombre de redemarrages a chaud.
+// advanced_corrected.hpp — DERIVE de advanced_original.hpp (port fidele), avec
+// 3 optimisations, a comparer a adv0..adv8 via scripts/stress.ps1 (adv6 vs
+// advc6). Strategies advc0..advc8 : memes plannings, memes mouvements, meme RNG.
+// Game alloue SUR LA PILE (pas de new / make_unique), comme l'original.
 //
-// Fragment de solver.hpp : inclus par lui APRES la definition de Instance.
-// Tout vit dans le namespace tsp::adv (modele de donnees totalement distinct du
-// coeur : Point, Tour a tableaux fixes, RNG Xoroshiro), branche sur solve() via
-// l'adaptateur solveAdvanced() en bas de fichier. Requiert C++20 (operator<=>,
-// std::erase_if, parametre `auto` de fonction).
+//   >>> Seules differences avec advanced_original.hpp (pour ne pas refaire) : <<<
+//   (1) Precalcul mort supprime : common_direct_neighbors (~2,16 Mo, ecrit mais
+//       jamais relu) + les tableaux membres delaunay_triangles/delaunay_edges
+//       (le BFS n'utilise que le `set` local). Game ~5 Mo -> ~2,9 Mo, et le
+//       O(n^2) de build_common_direct_neighbors disparait -> plus de budget.
+//   (3) Don't-look bits dans three_opt3 : on ne reexamine que les noeuds dont
+//       une arete a change, au lieu du `goto restart` (rescan complet apres
+//       chaque amelioration). Meme optimum local, beaucoup moins de scans.
+//   (4) distance_matrix en float (720 Ko -> 360 Ko, meilleur cache). Longueurs
+//       et gains restent accumules en double (cast (double) sur le 1er terme).
+//
+//   >>> Decision double/float (question tranchee) : on ne passe PAS tout en
+//   float. La matrice reste en float (cache), mais TOUT calcul de
+//   gain/longueur reste en double (promotion (double) avant soustraction)
+//   -> pas de cancellation catastrophique sur les criteres de gain (critique
+//   pour des mouvements enchaines type LK). Double ne coute rien cote empreinte.
+//
+//   >>> NON RETENU (teste le 2026-06-13, ne pas refaire) : listes de candidats
+//   par alpha-nearness (MST), alpha(i,j)=c(i,j)-beta(i,j), tri (alpha, euclid)
+//   au lieu de (distance-graphe Delaunay, euclid). Mesure a 1,2 s sur 30
+//   instances N=300 : LEGEREMENT NEGATIF (baseline adv 20 victoires / advc 10 ;
+//   +0,02 % de longueur moyenne), neutre a plein budget. Raison : pour N<=300
+//   euclidien, MST ⊆ Delaunay, donc les bonnes aretes sont DEJA dans les 64
+//   candidats Delaunay ; reordonner n'ajoute aucune arete utile et ne fait que
+//   perturber l'echantillonnage SA regle sur l'ordre Delaunay. L'alpha-nearness
+//   ne paie que pour des listes COURTES (~5-10), qu'on n'utilise pas : le moteur
+//   n'est PAS limite par la qualite des candidats. (Le 1-tree complet + sous-
+//   gradient pi de LKH ameliorerait l'ordre mais pour le meme constat : aretes
+//   deja presentes -> gain attendu marginal pour un cout/risque eleve.)
+//
+// Tout le reste est identique a advanced_original.hpp ; voir ce fichier pour la
+// liste des adaptations framework (A-E). Fragment de solver.hpp, C++20.
 // =============================================================================
 
 #include <algorithm>
-#include <array>
 #include <chrono>
 #include <cmath>
 #include <compare>
 #include <cstdint>
-#include <memory>
-#include <random>
 #include <set>
 #include <tuple>
 #include <vector>
 
 namespace tsp {
-namespace adv {
+namespace advc {
 
 using namespace std;
 
 constexpr int max_seed_count = 15;
 constexpr int max_points_count = 300;
 constexpr int max_neighbors_count = 64;
-constexpr int max_common_direct_neighbors_count = 5;
 constexpr int log_lut_size = 8192;  // 2 ^ 13
 
 constexpr int random_sub_buffer_size = 512;
@@ -52,9 +74,7 @@ static double cross(const Point& O, const Point& A, const Point& B)
     return (A.x - O.x) * (B.y - O.y) - (A.y - O.y) * (B.x - O.x);
 }
 
-// -----------------------------------------------------------------------------
 // RNG Xoroshiro128 avec buffer pre-genere (debit eleve pour le recuit).
-// -----------------------------------------------------------------------------
 struct Xoroshiro128
 {
     template <int k>
@@ -163,9 +183,6 @@ private:
     uint64_t m_buffer[random_buffer_size];
 };
 
-// -----------------------------------------------------------------------------
-// Triangulation de Delaunay (Bowyer-Watson) -> listes de voisins candidats.
-// -----------------------------------------------------------------------------
 struct Edge
 {
     int u = 0, v = 0;
@@ -246,7 +263,7 @@ static set<Triangle> make_delaunay_triangulation(int points_count, Point const p
             if (!inserted)
                 edges.erase(insertion);
             };
-        for (size_t t = 0; t < triangles.size(); ++t)
+        for (int t = 0; t < (int)triangles.size(); ++t)
         {
             auto& triangle = triangles[t];
             if (circumcircle_contains(triangle, pts, p))
@@ -308,16 +325,8 @@ static void compute_delaunay_distance_matrix(int points_count, set<Edge> const& 
     }
 }
 
-struct CommonDirectNeighbors
-{
-    int size = 0;
-    int indexes[max_common_direct_neighbors_count] = { 0 };
-};
-
-// -----------------------------------------------------------------------------
-// Game : precalcul (matrice de distances, voisins, LUT log) + budget temps.
-// Adapte au framework : prend une Instance, un budget (secondes) et une graine.
-// -----------------------------------------------------------------------------
+// Game. (1) common_direct_neighbors et les tableaux delaunay_* membres retires
+// (morts). (4) distance_matrix en float. Le reste identique a l'original.
 struct Game
 {
     Game(int points_count_, const Instance& inst, double given_time_, uint64_t seed)
@@ -330,7 +339,6 @@ struct Game
         for (int i = 0; i < points_count; ++i) { points[i].x = inst.x[i]; points[i].y = inst.y[i]; }
         build_distance_matrix();
         build_neighbors();
-        build_common_direct_neighbors();
         build_log_lut();
     }
 
@@ -338,15 +346,10 @@ struct Game
     int points_count;
     double given_time;
     Point points[max_points_count];
-    double distance_matrix[max_points_count][max_points_count] = { 0. };
-    int delaunay_triangles_count = 0;
-    Triangle delaunay_triangles[2 * max_points_count];
-    int delaunay_edges_count = 0;
-    Edge delaunay_edges[3 * max_points_count];
+    float distance_matrix[max_points_count][max_points_count] = { { 0.f } };  // (4) float
     int neighbors_count;
-    int neighbors[max_points_count][max_neighbors_count] = { 0 };
+    int neighbors[max_points_count][max_neighbors_count] = { { 0 } };
     int direct_neighbors_count[max_points_count] = { 0 };
-    CommonDirectNeighbors common_direct_neighbors[max_points_count][max_points_count] = { 0 };
     Xoroshiro128 rng;
     double log_lut[log_lut_size] = { 0 };
 
@@ -365,7 +368,7 @@ private:
     {
         for (int i = 0; i < points_count; ++i)
             for (int j = 0; j < i; ++j) {
-                double d = distance(points[i], points[j]);
+                float d = (float)distance(points[i], points[j]);
                 distance_matrix[i][j] = d;
                 distance_matrix[j][i] = d;
             }
@@ -374,8 +377,6 @@ private:
     void build_neighbors()
     {
         auto delaunay_triangles_set = make_delaunay_triangulation(points_count, points);
-        delaunay_triangles_count = (int)delaunay_triangles_set.size();
-        copy(delaunay_triangles_set.begin(), delaunay_triangles_set.end(), delaunay_triangles);
 
         set<Edge> delaunay_edges_set;
         for (auto const& triangle : delaunay_triangles_set)
@@ -384,10 +385,8 @@ private:
             delaunay_edges_set.emplace(triangle.b, triangle.c);
             delaunay_edges_set.emplace(triangle.c, triangle.a);
         }
-        delaunay_edges_count = (int)delaunay_edges_set.size();
-        copy(delaunay_edges_set.begin(), delaunay_edges_set.end(), delaunay_edges);
 
-        static int delaunay_distance_matrix[max_points_count][max_points_count];
+        int delaunay_distance_matrix[max_points_count][max_points_count];
         compute_delaunay_distance_matrix(points_count, delaunay_edges_set, delaunay_distance_matrix);
 
         tuple<int, double, int> tmp[max_points_count];
@@ -403,29 +402,6 @@ private:
                 neighbors[i][k] = index;
                 if (!direct_neighbors_count[i] && delaunay_distance > 1)
                     direct_neighbors_count[i] = k;
-            }
-        }
-    }
-
-    void build_common_direct_neighbors()
-    {
-        bool mark[max_points_count];
-        for (int i = 0; i < points_count; ++i)
-        {
-            fill(mark, mark + points_count, false);
-            for (int a = 0; a < direct_neighbors_count[i]; ++a)
-                mark[neighbors[i][a]] = true;
-
-            for (int j = 0; j < i; ++j)
-            {
-                auto& cdn = common_direct_neighbors[i][j];
-                for (int b = 0; b < direct_neighbors_count[j]; ++b)
-                {
-                    int v = neighbors[j][b];
-                    if (mark[v])
-                        cdn.indexes[cdn.size++] = v;
-                }
-                common_direct_neighbors[j][i] = cdn;
             }
         }
     }
@@ -453,7 +429,7 @@ struct Tour
 
 struct Tours
 {
-    Tour tours[max_seed_count] = { };
+    Tour tours[max_seed_count] = {};
     int size = 0;
 
     void for_each(auto fct)
@@ -464,9 +440,6 @@ struct Tours
     }
 };
 
-// -----------------------------------------------------------------------------
-// Mouvements 3-opt : 7 reconnexions possibles d'un triplet d'aretes.
-// -----------------------------------------------------------------------------
 static void apply_tour2(int type, int i01, int i12, int i20, Tour& tour, int positions[max_points_count])
 {
     if (type == 0) {
@@ -502,9 +475,6 @@ static void apply_tour2(int type, int i01, int i12, int i20, Tour& tour, int pos
     }
 }
 
-// -----------------------------------------------------------------------------
-// Recuit simule : 2-opt (variante adv8) et 3-opt (adv0..adv7) sur voisins.
-// -----------------------------------------------------------------------------
 static void simulated_annealing_2opt9(Tour& tour, Game& game, Tours& tours, int tours_count, double T_min, double T_max = 35, double time_limit = 0., int neighbors_count = 24)
 {
     neighbors_count = neighbors_count ? std::min(neighbors_count, game.neighbors_count) : game.neighbors_count;
@@ -549,7 +519,7 @@ static void simulated_annealing_2opt9(Tour& tour, Game& game, Tours& tours, int 
                 int l0 = tour.tour[i10 + 1];
                 int l1 = tour.tour[i01 + 1];
 
-                double best_gain = distance_matrix[r0][l1] + distance_matrix[r1][l0] - distance_matrix[r0][r1] - distance_matrix[l1][l0];
+                double best_gain = (double)distance_matrix[r0][l1] + distance_matrix[r1][l0] - distance_matrix[r0][r1] - distance_matrix[l1][l0];
                 bool accept = best_gain > 0. || best_gain > T * game.random_log();
 
                 if (accept)
@@ -626,10 +596,10 @@ static void simulated_annealing_3opt9(Tour& tour, Game& game, Tours& tours, int 
                 int l1 = tour.tour[i01 + 1];
                 int l2 = tour.tour[i12 + 1];
 
-                double const* d_r0 = distance_matrix[r0];
-                double const* d_r1 = distance_matrix[r1];
-                double const* d_l1 = distance_matrix[l1];
-                double const* d_l0 = distance_matrix[l0];
+                const float* d_r0 = distance_matrix[r0];
+                const float* d_r1 = distance_matrix[r1];
+                const float* d_l1 = distance_matrix[l1];
+                const float* d_l0 = distance_matrix[l0];
 
                 double r0l1 = d_r0[l1];
                 double r0r1 = d_r0[r1];
@@ -698,9 +668,6 @@ static Tour get_best(Game& game, Tours& tours)
     return tours.tours[0];
 }
 
-// -----------------------------------------------------------------------------
-// Constructions : enveloppe convexe + insertion par regret-3.
-// -----------------------------------------------------------------------------
 static Tour make_convex_hull(const Point points[max_points_count], int points_count)
 {
     Tour tour;
@@ -771,7 +738,7 @@ static void fill_with_regret3_2(Game& game, Tour& tour)
             {
                 int a = tour.tour[i];
                 int b = tour.tour[i + 1];
-                double inc = dist[a][index] + dist[index][b] - dist[a][b];
+                double inc = (double)dist[a][index] + dist[index][b] - dist[a][b];
 
                 if (inc < c0) { c2 = c1; c1 = c0; c0 = inc; best_pos = i; }
                 else if (inc < c1) { c2 = c1; c1 = inc; }
@@ -796,9 +763,10 @@ static void fill_with_regret3_2(Game& game, Tour& tour)
     }
 }
 
-// -----------------------------------------------------------------------------
-// Recherche locale 3-opt deterministe restreinte aux voisins candidats.
-// -----------------------------------------------------------------------------
+// (3) Recherche locale 3-opt avec DON'T-LOOK BITS : on n'examine que les noeuds
+// "actifs". Un noeud sans mouvement ameliorant est endormi jusqu'a ce qu'une
+// arete adjacente change. Remplace le `goto restart` (rescan complet) de
+// l'original ; meme optimum local, beaucoup moins de scans.
 static void three_opt3(Tour& tour, Game const& game, int neighbors_count)
 {
     int positions[max_points_count];
@@ -806,103 +774,128 @@ static void three_opt3(Tour& tour, Game const& game, int neighbors_count)
         positions[tour.tour[i]] = i;
 
     auto& distance_matrix = game.distance_matrix;
-    while (true)
-    {
-        for (int a = 0; a < game.points_count; ++a)
+    char dontlook[max_points_count] = { 0 };
+
+    // Mouvement 3-opt ameliorant ancre en `a` ? Si oui : applique, reveille les
+    // 6 extremites des aretes modifiees, renvoie true.
+    auto tryAnchor = [&](int a) -> bool {
+        int n_end = std::max(game.direct_neighbors_count[a], neighbors_count);
+        for (int k_a = 0; k_a < 2; ++k_a)
         {
-            int n_end = std::max(game.direct_neighbors_count[a], neighbors_count);
-            for (int k_a = 0; k_a < 2; ++k_a)
+            int i01 = k_a ? positions[a] : (tour.size + positions[a] - 1) % tour.size;
+            if (i01 >= tour.size - 2)
+                continue;
+            int r0 = tour.tour[i01];
+            int l1 = tour.tour[i01 + 1];
+
+            for (int n0 = 0; n0 < n_end - 1; ++n0)
             {
-                int i01 = k_a ? positions[a] : (tour.size + positions[a] - 1) % tour.size;
-                if (i01 >= tour.size - 2)
-                    continue;
-                int r0 = tour.tour[i01];
-                int l1 = tour.tour[i01 + 1];
-
-                for (int n0 = 0; n0 < n_end - 1; ++n0)
+                int b = game.neighbors[a][n0];
+                for (int k_b = 0; k_b < 2; ++k_b)
                 {
-                    int b = game.neighbors[a][n0];
-                    for (int k_b = 0; k_b < 2; ++k_b)
+                    int i12 = k_b ? positions[b] : (tour.size + positions[b] - 1) % tour.size;
+                    if (i12 <= i01 || i12 >= tour.size - 1)
+                        continue;
+                    int r1 = tour.tour[i12];
+                    int l2 = tour.tour[i12 + 1];
+
+                    for (int n1 = n0 + 1; n1 < n_end; ++n1)
                     {
-                        int i12 = k_b ? positions[b] : (tour.size + positions[b] - 1) % tour.size;
-                        if (i12 <= i01 || i12 >= tour.size - 1)
-                            continue;
-                        int r1 = tour.tour[i12];
-                        int l2 = tour.tour[i12 + 1];
-
-                        for (int n1 = n0 + 1; n1 < n_end; ++n1)
+                        int c = game.neighbors[a][n1];
+                        for (int k_c = 0; k_c < 2; ++k_c)
                         {
-                            int c = game.neighbors[a][n1];
-                            for (int k_c = 0; k_c < 2; ++k_c)
+                            int i20 = k_c ? positions[c] : (tour.size + positions[c] - 1) % tour.size;
+                            if (i20 <= i12)
+                                continue;
+                            int r2 = tour.tour[i20];
+                            int l0 = tour.tour[i20 + 1];
+
+                            const float* d_r0 = distance_matrix[r0];
+                            const float* d_r1 = distance_matrix[r1];
+                            const float* d_l1 = distance_matrix[l1];
+                            const float* d_l0 = distance_matrix[l0];
+
+                            double r0l1 = d_r0[l1];
+                            double r0r1 = d_r0[r1];
+                            double r0r2 = d_r0[r2];
+                            double r0l2 = d_r0[l2];
+                            double r1l2 = d_r1[l2];
+                            double r1r2 = d_r1[r2];
+                            double r1l0 = d_r1[l0];
+                            double l1l0 = d_l1[l0];
+                            double l1l2 = d_l1[l2];
+                            double l1r2 = d_l1[r2];
+                            double l2l0 = d_l0[l2];
+                            double r2l0 = d_l0[r2];
+
+                            double cost[7] = {
+                                r0r1 + l1l2 + r2l0,
+                                r0l1 + r1r2 + l2l0,
+                                r0r2 + r1l2 + l1l0,
+                                r0r1 + l1r2 + l2l0,
+                                r0l2 + l1r2 + r1l0,
+                                r0r2 + l1l2 + r1l0,
+                                r0l2 + r1r2 + l1l0,
+                            };
+
+                            double best_cost = cost[0];
+                            int best_type = 0;
+                            bool better;
+
+                            STEP(1);
+                            STEP(2);
+                            STEP(3);
+                            STEP(4);
+                            STEP(5);
+                            STEP(6);
+
+                            if (r0l1 + r1l2 + r2l0 - best_cost - 1e-9 > 0.)
                             {
-                                int i20 = k_c ? positions[c] : (tour.size + positions[c] - 1) % tour.size;
-                                if (i20 <= i12)
-                                    continue;
-                                int r2 = tour.tour[i20];
-                                int l0 = tour.tour[i20 + 1];
-
-                                double const* d_r0 = distance_matrix[r0];
-                                double const* d_r1 = distance_matrix[r1];
-                                double const* d_l1 = distance_matrix[l1];
-                                double const* d_l0 = distance_matrix[l0];
-
-                                double r0l1 = d_r0[l1];
-                                double r0r1 = d_r0[r1];
-                                double r0r2 = d_r0[r2];
-                                double r0l2 = d_r0[l2];
-                                double r1l2 = d_r1[l2];
-                                double r1r2 = d_r1[r2];
-                                double r1l0 = d_r1[l0];
-                                double l1l0 = d_l1[l0];
-                                double l1l2 = d_l1[l2];
-                                double l1r2 = d_l1[r2];
-                                double l2l0 = d_l0[l2];
-                                double r2l0 = d_l0[r2];
-
-                                double cost[7] = {
-                                    r0r1 + l1l2 + r2l0,
-                                    r0l1 + r1r2 + l2l0,
-                                    r0r2 + r1l2 + l1l0,
-                                    r0r1 + l1r2 + l2l0,
-                                    r0l2 + l1r2 + r1l0,
-                                    r0r2 + l1l2 + r1l0,
-                                    r0l2 + r1r2 + l1l0,
-                                };
-
-                                double best_cost = cost[0];
-                                int best_type = 0;
-                                bool better;
-
-                                STEP(1);
-                                STEP(2);
-                                STEP(3);
-                                STEP(4);
-                                STEP(5);
-                                STEP(6);
-
-                                if (r0l1 + r1l2 + r2l0 - best_cost - 1e-9 > 0.)
-                                {
-                                    apply_tour2(best_type, i01, i12, i20, tour, positions);
-                                    goto restart;
-                                }
+                                apply_tour2(best_type, i01, i12, i20, tour, positions);
+                                dontlook[r0] = 0; dontlook[l1] = 0;
+                                dontlook[r1] = 0; dontlook[l2] = 0;
+                                dontlook[r2] = 0; dontlook[l0] = 0;
+                                return true;
                             }
                         }
                     }
                 }
             }
         }
-        break;
-    restart:
-        continue;
+        return false;
+    };
+
+    bool improvedAny = true;
+    while (improvedAny)
+    {
+        improvedAny = false;
+        for (int a = 0; a < game.points_count; ++a)
+        {
+            if (dontlook[a])
+                continue;
+            if (tryAnchor(a))
+                improvedAny = true;
+            else
+                dontlook[a] = 1;
+        }
     }
 }
 
-// -----------------------------------------------------------------------------
-// Plannings : chaque variante alterne polissage 3-opt et recuit, avec des
-// temperatures decroissantes et des redemarrages a chaud de plus en plus longs.
-// -----------------------------------------------------------------------------
+// Parametres scalaires du planning 3-opt+recuit. Les VALEURS PAR DEFAUT
+// reproduisent EXACTEMENT adv6 -> advc0..advc8 (qui appellent schedule_3opt sans
+// p) restent identiques au port. Sert au sweep advs* (voir solveSweep plus bas).
+struct SweepParams
+{
+    double t_min = 5.;        // T_min du recuit (arg `5.` d'origine)
+    int    sa_neighbors = 24; // voisins echantillonnes par le recuit
+    int    tours_count = 5;   // nb de tournees maintenues par le recuit
+    int    ls_neighbors = 40; // voisins de la passe 3-opt "large"
+};
+
+// run_variant : reproduit a l'identique les variantes i==0..8 de find_tour.
 static void schedule_3opt(Game& game, Tour& tour, Tours& tours,
-                          std::initializer_list<std::pair<double, int>> steps)
+                          std::initializer_list<std::pair<double, int>> steps,
+                          SweepParams p = {})
 {
     tour = make_convex_hull(game.points, game.points_count);
     fill_with_regret3_2(game, tour);
@@ -910,10 +903,10 @@ static void schedule_3opt(Game& game, Tour& tour, Tours& tours,
     for (auto [tmax, div] : steps)
     {
         three_opt3(tour, game, 0);
-        three_opt3(tour, game, 40);
-        simulated_annealing_3opt9(tour, game, tours, 5, 5., tmax, game.remaining_time(.2, div), 24);
+        three_opt3(tour, game, p.ls_neighbors);
+        simulated_annealing_3opt9(tour, game, tours, p.tours_count, p.t_min, tmax, game.remaining_time(.2, div), p.sa_neighbors);
     }
-    three_opt3(tour, game, 40);
+    three_opt3(tour, game, p.ls_neighbors);
 }
 
 static void run_variant(int variant, Game& game, Tour& tour)
@@ -922,7 +915,6 @@ static void run_variant(int variant, Game& game, Tour& tour)
     switch (variant)
     {
     case 0: {
-        // Re-optimise tout le pool de tournees a chaque palier (plus couteux).
         tour = make_convex_hull(game.points, game.points_count);
         fill_with_regret3_2(game, tour);
         tours.tours[tours.size++] = tour;
@@ -945,7 +937,6 @@ static void run_variant(int variant, Game& game, Tour& tour)
     case 6: schedule_3opt(game, tour, tours, { {35.,12},{35.,11},{35.,10},{35.,9},{35.,8},{35.,7},{31.,6},{27.,5},{24.,4},{21.,3},{18.,2},{15.,1} }); break;
     case 7: schedule_3opt(game, tour, tours, { {35.,12},{35.,11},{35.,10},{35.,9},{35.,8},{35.,7},{31.,6},{27.,5},{24.,4},{21.,3},{18.,2},{15.,1} }); break;
     case 8: {
-        // Recuit 2-opt (au lieu de 3-opt), 6 tournees, voisinage reduit a 12.
         tour = make_convex_hull(game.points, game.points_count);
         fill_with_regret3_2(game, tour);
         tours.tours[tours.size++] = tour;
@@ -966,18 +957,16 @@ static void run_variant(int variant, Game& game, Tour& tour)
     }
 }
 
-// -----------------------------------------------------------------------------
-// Adaptateur framework : Instance -> moteur adv -> tournee (0 en tete).
-// -----------------------------------------------------------------------------
+// Instance -> moteur advc -> tournee (0 en tete). Game SUR LA PILE.
 inline std::vector<int> solveAdvanced(const Instance& I, int variant, unsigned seed,
                                       std::chrono::steady_clock::time_point deadline)
 {
     double budget = std::chrono::duration<double>(deadline - std::chrono::steady_clock::now()).count();
     if (budget < 0.) budget = 0.;
 
-    auto game = std::make_unique<Game>(I.n, I, budget, (uint64_t)seed);
+    Game game(I.n, I, budget, (uint64_t)seed);
     Tour tour;
-    run_variant(variant, *game, tour);
+    run_variant(variant, game, tour);
 
     std::vector<int> out;
     out.reserve(tour.size);
@@ -989,7 +978,54 @@ inline std::vector<int> solveAdvanced(const Instance& I, int variant, unsigned s
     return out;
 }
 
-}  // namespace adv
+// =============================================================================
+// SWEEP DE PARAMETRES — strategies advs0..advs6 (EXPERIMENTAL, hors --list).
+// -----------------------------------------------------------------------------
+// Meme moteur que advc, MEME planning que adv6/advc6 (case 6 : les 12 etapes
+// {35.,12}..{15.,1}), mais on fait varier UN parametre scalaire a la fois (OFAT)
+// autour du reglage de production, pour chercher mieux a PLEIN budget (4,3 s) ou
+// le moteur converge deja. advs0 = clone du baseline (doit coller a advc6 : sert
+// de temoin de non-regression du parametrage). Lance par scripts/sweep.ps1
+// contre adv6/advc6. Volontairement HORS de registeredStrategies() pour ne pas
+// alourdir `--strategy all`. Pour explorer d'autres valeurs : editer la table.
+// =============================================================================
+static const SweepParams sweep_table[] = {
+    /* advs0 */ { 5., 24, 5, 40 },  // baseline = adv6/advc6 (temoin)
+    /* advs1 */ { 2., 24, 5, 40 },  // T_min   5 -> 2  (recuit plus froid)
+    /* advs2 */ { 8., 24, 5, 40 },  // T_min   5 -> 8  (recuit plus chaud)
+    /* advs3 */ { 5., 16, 5, 40 },  // voisins recuit 24 -> 16
+    /* advs4 */ { 5., 32, 5, 40 },  // voisins recuit 24 -> 32
+    /* advs5 */ { 5., 24, 3, 40 },  // tournees 5 -> 3 (moins de diversite, +iter/tour)
+    /* advs6 */ { 5., 24, 8, 40 },  // tournees 5 -> 8 (plus de diversite)
+};
+constexpr int sweep_count = (int)(sizeof(sweep_table) / sizeof(sweep_table[0]));
+
+// Instance -> moteur advc avec le jeu de parametres advs<id> -> tournee.
+inline std::vector<int> solveSweep(const Instance& I, int sweep_id, unsigned seed,
+                                   std::chrono::steady_clock::time_point deadline)
+{
+    double budget = std::chrono::duration<double>(deadline - std::chrono::steady_clock::now()).count();
+    if (budget < 0.) budget = 0.;
+    if (sweep_id < 0 || sweep_id >= sweep_count) sweep_id = 0;
+
+    Game game(I.n, I, budget, (uint64_t)seed);
+    Tour tour;
+    Tours tours;
+    schedule_3opt(game, tour, tours,
+                  { {35.,12},{35.,11},{35.,10},{35.,9},{35.,8},{35.,7},{31.,6},{27.,5},{24.,4},{21.,3},{18.,2},{15.,1} },
+                  sweep_table[sweep_id]);
+
+    std::vector<int> out;
+    out.reserve(tour.size);
+    int pos0 = 0;
+    for (int k = 0; k < tour.size; ++k)
+        if (tour.tour[k] == 0) { pos0 = k; break; }
+    for (int k = 0; k < tour.size; ++k)
+        out.push_back(tour.tour[(pos0 + k) % tour.size]);
+    return out;
+}
+
+}  // namespace advc
 }  // namespace tsp
 
 #undef STEP

@@ -241,7 +241,8 @@ inline void localOpt(const Instance& I, Tour& t, TimePoint deadline) {
 
 #include "strategies/sa.hpp"
 #include "strategies/ils.hpp"
-#include "strategies/advanced.hpp"
+#include "strategies/advanced_original.hpp"
+#include "strategies/advanced_corrected.hpp"
 
 namespace tsp {
 
@@ -250,6 +251,7 @@ inline const std::vector<std::string>& registeredStrategies() {
     static const std::vector<std::string> names = {
         "nn", "greedy", "nn2opt", "greedy2opt", "local", "sa", "ils",
         "adv0", "adv1", "adv2", "adv3", "adv4", "adv5", "adv6", "adv7", "adv8",
+        "advc0", "advc1", "advc2", "advc3", "advc4", "advc5", "advc6", "advc7", "advc8",
     };
     return names;
 }
@@ -296,6 +298,18 @@ inline Tour solve(const Instance& I, const std::string& strategy,
     if (strategy.size() == 4 && strategy.compare(0, 3, "adv") == 0 &&
         strategy[3] >= '0' && strategy[3] <= '8') {
         return adv::solveAdvanced(I, strategy[3] - '0', seed, deadline);
+    }
+    // Variante corrigée (don't-look bits, float, précalcul allégé) : advc0..advc8.
+    if (strategy.size() == 5 && strategy.compare(0, 4, "advc") == 0 &&
+        strategy[4] >= '0' && strategy[4] <= '8') {
+        return advc::solveAdvanced(I, strategy[4] - '0', seed, deadline);
+    }
+    // Sweep de paramètres (EXPÉRIMENTAL, hors registre/--list) : advs0..advs6.
+    // Moteur advc + planning adv6, un paramètre scalaire varié par variante.
+    // Table dans advanced_corrected.hpp ; lancé par scripts/sweep.ps1.
+    if (strategy.size() == 5 && strategy.compare(0, 4, "advs") == 0 &&
+        strategy[4] >= '0' && strategy[4] <= '6') {
+        return advc::solveSweep(I, strategy[4] - '0', seed, deadline);
     }
     // défaut : ILS (stratégie retenue pour CodinGame)
     return ils(I, rng, deadline, bestConstruction(I));
