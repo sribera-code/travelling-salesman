@@ -7,16 +7,31 @@ minimisant la distance euclidienne totale (N ≤ 300, ≤ 5 s).
 ## Structure
 
 ```
-src/solver.hpp           Tout le solveur (constructions, recherches locales, métaheuristiques)
+src/solver.hpp           Coeur partagé : Instance, constructions, 2-opt/Or-opt, dispatcher solve()
+src/strategies/          Une métaheuristique par fichier (incluses par solver.hpp)
+  ils.hpp                Iterated Local Search + double-bridge (stratégie par défaut)
+  sa.hpp                 Recuit simulé
+  advanced.hpp           Moteur avancé adv0..adv8 (Delaunay + regret-3 + 3-opt + recuit)
 src/main.cpp             Harnais local : choix de stratégie, budget temps, stats
 src/codingame_main.cpp   Main minimal pour CodinGame (ILS, budget 4,3 s)
 codingame/solution.cpp   Fichier UNIQUE généré, à coller dans l'éditeur CodinGame
 scripts/build.ps1        Compile build/tsp.exe (+ vérifie le bundle)
 scripts/gen.ps1          Génère une instance aléatoire
-scripts/bench.ps1        Compare les stratégies sur tests/*.txt
-scripts/bundle.ps1       Régénère codingame/solution.cpp depuis src/
+scripts/bench.ps1        Compare les stratégies sur tests/*.txt (instances figées)
+scripts/stress.ps1       Compare sur N instances aléatoires (agrégat progressif + barre), vérifie le temps réel
+scripts/bundle.ps1       Régénère codingame/solution.cpp (inline récursif des #include locaux)
 tests/                   Instances de test (exemple du puzzle + aléatoires)
 ```
+
+## Ajouter une stratégie
+
+1. Créez `src/strategies/ma_strat.hpp` (modèle : `ils.hpp`). Le header est inclus
+   par `solver.hpp` *après* le cœur dont il dépend ; il ne s'inclut donc pas
+   lui-même `solver.hpp` et n'a pas de `#pragma once` à gérer côté bundle.
+2. Dans `src/solver.hpp` : ajoutez `#include "strategies/ma_strat.hpp"` (avec les
+   autres) puis une branche `if (strategy == "ma_strat") ...` dans `solve()`.
+3. `.\scripts\bundle.ps1` la récupère automatiquement (résolution récursive des
+   inclusions locales) — aucun script à modifier.
 
 ## Stratégies
 
@@ -29,10 +44,12 @@ tests/                   Instances de test (exemple du puzzle + aléatoires)
 | `local`      | Meilleure construction + 2-opt + Or-opt (segments de 1 à 3 villes) |
 | `sa`         | Recuit simulé (mouvements 2-opt, refroidissement géométrique)      |
 | `ils`        | **Iterated Local Search** : optimum local → double-bridge → ré-optimisation. Stratégie par défaut et celle du bundle CodinGame. |
+| `adv0`–`adv8`| **Moteur avancé** (`src/strategies/advanced.hpp`) : enveloppe convexe → insertion regret-3 → alternance 3-opt (voisins via triangulation de Delaunay) + recuit. Les variantes diffèrent par leur planning de température / redémarrages ; `adv8` utilise du 2-opt. `adv6` est la variante de production. |
 
-Benchmark indicatif (budget 2 s, écart à la meilleure) : `ils` gagne sur toutes
-les instances ; `sa` suit à ~0–1,5 % ; `local` à ~2–3,5 % ; `nn` seul est à
-20–30 % de la meilleure.
+Benchmark indicatif (budget 4,3 s, écart moyen sur N=300 aléatoires) : les
+`adv*` mènent (~0,05–0,10 %), `ils` suit de près (~0,15 %), `sa` à ~0,8 %,
+`local` à ~3 %, `nn`/`greedy` seuls à 20–30 % de la meilleure. À budget plus
+court l'avantage des `adv*` se creuse.
 
 ## Utilisation
 
@@ -43,14 +60,39 @@ les instances ; `sa` suit à ~0–1,5 % ; `local` à ~2–3,5 % ; `nn` seul est 
 # Résoudre une instance (stratégie par défaut : ils, 4,5 s)
 Get-Content tests\n100_s3.txt | build\tsp.exe
 
-# Comparer des stratégies
+# Comparer des stratégies sur les instances figées de tests/
 build\tsp.exe --strategy sa --time 1000 --seed 7 --stats < tests\n300_s5.txt
 .\scripts\bench.ps1 -TimeMs 2000                  # tableau comparatif complet
-.\scripts\bench.ps1 -Strategies ils,sa -TimeMs 4300
+.\scripts\bench.ps1 -Strategies ils,adv6 -TimeMs 4300
+
+# Stress test : N=300 sur beaucoup d'instances aléatoires, au budget CodinGame,
+# en vérifiant que chaque réponse reste sous la limite des 5 s (temps réel).
+.\scripts\stress.ps1 -N 300 -Count 30 -TimeMs 4300
+.\scripts\stress.ps1 -Strategies ils,adv6 -Count 50
+.\scripts\stress.ps1 -Strategies all -Count 20      # toutes les strategies (via --list)
 
 # Générer de nouvelles instances
 .\scripts\gen.ps1 -N 250 -Seed 99 -Out tests\n250_s99.txt
 ```
+
+## Lire le tableau du stress
+
+`stress.ps1` réaffiche l'agrégat après **chaque** instance (donc des résultats
+avant la fin du run), précédé d'une barre de progression. Le tableau est trié
+par `Ecart%` croissant ; colonnes :
+
+- **AvgLen** — longueur moyenne (tournées valides).
+- **Ecart% / MaxEcart%** — écart moyen / pire écart à la meilleure stratégie de
+  *chaque* instance (0 % = meilleure). C'est la métrique de qualité clé.
+- **AvgMs / MaxMs** — temps de calcul interne du solveur (moyen / max).
+- **AvgWall / MaxWall** — temps mur réel du process (moyen / max) ; c'est lui qui
+  compte pour la limite des 5 s de CodinGame.
+- **Invalid / Overtime** — nombre de tournées invalides / au-delà de `-LimitMs`.
+  Doivent rester à **0**.
+
+Suit un bloc « Victoires par instance » (combien de fois chaque stratégie a été
+strictement la meilleure). `build\tsp.exe --list` imprime les stratégies
+enregistrées — c'est ce que déroule `-Strategies all`.
 
 ## Soumettre sur CodinGame
 
@@ -63,7 +105,8 @@ dans `main`) pour rester sous la limite des 5 s.
 
 ## Compilateur
 
-Le projet utilise C++17, sans dépendance. Sous Windows :
+Le projet utilise C++20 (le moteur `advanced.hpp` s'appuie sur `operator<=>`,
+`std::erase_if`…), sans dépendance. Sous Windows :
 
 ```powershell
 winget install -e --id BrechtSanders.WinLibs.POSIX.UCRT --source winget

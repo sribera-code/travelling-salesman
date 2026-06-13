@@ -29,13 +29,20 @@ int main(int argc, char** argv) {
         else if (a == "--time" && i + 1 < argc) timeMs = std::stoi(argv[++i]);
         else if (a == "--seed" && i + 1 < argc) seed = (unsigned)std::stoul(argv[++i]);
         else if (a == "--stats") stats = true;
+        else if (a == "--list") {
+            // Imprime les stratégies enregistrées (une par ligne) ; sert à
+            // scripts/stress.ps1 -Strategies all. Ne lit pas stdin.
+            for (const auto& s : tsp::registeredStrategies()) std::cout << s << "\n";
+            return 0;
+        }
         else if (a == "--help" || a == "-h") {
             std::cout
                 << "Usage : tsp [options] < instance.txt\n"
-                << "  --strategy nn|greedy|nn2opt|greedy2opt|local|sa|ils  (defaut: ils)\n"
-                << "  --time <ms>   budget temps pour sa/ils              (defaut: 4500)\n"
-                << "  --seed <s>    graine aleatoire                      (defaut: 12345)\n"
-                << "  --stats       ecrit 'strategy;n;length;ms' sur stderr\n";
+                << "  --strategy <nom>  strategie a executer               (defaut: ils)\n"
+                << "  --time <ms>   budget temps                           (defaut: 4500)\n"
+                << "  --seed <s>    graine aleatoire                       (defaut: 12345)\n"
+                << "  --stats       ecrit 'strategy;n;length;ms' sur stderr\n"
+                << "  --list        imprime les strategies enregistrees, une par ligne\n";
             return 0;
         } else {
             std::cerr << "option inconnue : " << a << "\n";

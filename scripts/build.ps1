@@ -30,12 +30,12 @@ Write-Host "Compilateur : $gxx"
 
 New-Item -ItemType Directory -Force "$root\build" | Out-Null
 
-& $gxx -O2 -std=c++17 -Wall -Wextra -static -o "$root\build\tsp.exe" "$root\src\main.cpp"
+& $gxx -O2 -std=c++20 -Wall -Wextra -static -o "$root\build\tsp.exe" "$root\src\main.cpp"
 if ($LASTEXITCODE -ne 0) { Write-Error "echec de compilation de tsp.exe" }
 Write-Host "OK -> build\tsp.exe"
 
 if (Test-Path "$root\codingame\solution.cpp") {
-    & $gxx -O2 -std=c++17 -static -o "$root\build\solution.exe" "$root\codingame\solution.cpp"
+    & $gxx -O2 -std=c++20 -static -o "$root\build\solution.exe" "$root\codingame\solution.cpp"
     if ($LASTEXITCODE -ne 0) { Write-Error "echec de compilation de solution.exe" }
     Write-Host "OK -> build\solution.exe (verification du bundle CodinGame)"
 }

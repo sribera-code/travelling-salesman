@@ -7,3 +7,4 @@ build/
 CMakeCache.txt
 CMakeFiles/
 cmake-build-*/
+temp/

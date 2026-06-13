@@ -231,96 +231,27 @@ inline void localOpt(const Instance& I, Tour& t, TimePoint deadline) {
 }
 
 // -----------------------------------------------------------------------------
-// Métaheuristiques
+// Métaheuristiques (une par fichier dans src/strategies/).
+// Incluses ICI, apres le coeur dont elles dependent, et avant solve() qui les
+// appelle. Pour ajouter une strategie : creez src/strategies/xxx.hpp puis
+// ajoutez l'#include ci-dessous et une branche dans solve(). bundle.ps1 inline
+// ces headers automatiquement (inclusions locales resolues recursivement).
 // -----------------------------------------------------------------------------
+}  // namespace tsp
 
-// Perturbation double-bridge (4-opt) : casse les optima locaux du 2-opt
-// sans détruire la structure globale de la tournée. Garde 0 en tête.
-inline Tour doubleBridge(const Tour& t, std::mt19937& rng) {
-    int n = (int)t.size();
-    if (n < 8) return t;
-    std::uniform_int_distribution<int> dist(1, n - 1);
-    int p[3] = {dist(rng), dist(rng), dist(rng)};
-    std::sort(p, p + 3);
-    if (p[0] == p[1] || p[1] == p[2]) return t;
-    Tour r;
-    r.reserve(n);
-    r.insert(r.end(), t.begin(), t.begin() + p[0]);
-    r.insert(r.end(), t.begin() + p[1], t.begin() + p[2]);
-    r.insert(r.end(), t.begin() + p[0], t.begin() + p[1]);
-    r.insert(r.end(), t.begin() + p[2], t.end());
-    return r;
-}
+#include "strategies/sa.hpp"
+#include "strategies/ils.hpp"
+#include "strategies/advanced.hpp"
 
-// Iterated Local Search : optimum local -> perturbation -> ré-optimisation,
-// en gardant la meilleure tournée rencontrée, jusqu'à épuisement du budget.
-inline Tour ils(const Instance& I, std::mt19937& rng, TimePoint deadline, Tour init) {
-    Tour best = std::move(init);
-    localOpt(I, best, deadline);
-    double bestLen = tourLength(I, best);
-    Tour cur = best;
-    double curLen = bestLen;
-    int stagnation = 0;
-    while (now() < deadline) {
-        Tour cand = doubleBridge(cur, rng);
-        localOpt(I, cand, deadline);
-        double len = tourLength(I, cand);
-        if (len < curLen - 1e-9) {
-            cur = std::move(cand);
-            curLen = len;
-            stagnation = 0;
-        } else if (++stagnation >= 30) {
-            cur = best;  // redémarre depuis le meilleur connu
-            curLen = bestLen;
-            stagnation = 0;
-        }
-        if (curLen < bestLen - 1e-9) {
-            best = cur;
-            bestLen = curLen;
-        }
-    }
-    return best;
-}
+namespace tsp {
 
-// Recuit simulé sur mouvements 2-opt aléatoires, refroidissement géométrique
-// calé sur le temps. La ville 0 reste fixée en position 0.
-inline Tour anneal(const Instance& I, std::mt19937& rng, TimePoint deadline, Tour t) {
-    int n = (int)t.size();
-    if (n < 5) return t;
-    double len = tourLength(I, t);
-    Tour best = t;
-    double bestLen = len;
-
-    double avgEdge = len / n;
-    const double T0 = avgEdge * 0.7, Tend = avgEdge * 0.001;
-    TimePoint start = now();
-    double total = std::chrono::duration<double>(deadline - start).count();
-    if (total <= 0) return t;
-
-    std::uniform_int_distribution<int> pick(1, n - 1);
-    std::uniform_real_distribution<double> unif(0.0, 1.0);
-    double T = T0;
-    for (long iter = 0;; ++iter) {
-        if ((iter & 1023) == 0) {
-            double el = std::chrono::duration<double>(now() - start).count();
-            if (el >= total) break;
-            T = T0 * std::pow(Tend / T0, el / total);  // refroidissement géométrique
-        }
-        int i = pick(rng), j = pick(rng);
-        if (i > j) std::swap(i, j);
-        if (i == j || (i == 1 && j == n - 1)) continue;
-        int a = t[i - 1], b = t[i], c = t[j], e = t[(j + 1) % n];
-        double delta = I.d(a, c) + I.d(b, e) - I.d(a, b) - I.d(c, e);
-        if (delta < 0 || unif(rng) < std::exp(-delta / T)) {
-            std::reverse(t.begin() + i, t.begin() + j + 1);
-            len += delta;
-            if (len < bestLen - 1e-9) {
-                bestLen = len;
-                best = t;
-            }
-        }
-    }
-    return best;
+// Liste des stratégies enregistrées (source unique de vérité, ex. --strategy all).
+inline const std::vector<std::string>& registeredStrategies() {
+    static const std::vector<std::string> names = {
+        "nn", "greedy", "nn2opt", "greedy2opt", "local", "sa", "ils",
+        "adv0", "adv1", "adv2", "adv3", "adv4", "adv5", "adv6", "adv7", "adv8",
+    };
+    return names;
 }
 
 // -----------------------------------------------------------------------------
@@ -360,6 +291,11 @@ inline Tour solve(const Instance& I, const std::string& strategy,
         t = anneal(I, rng, saEnd, std::move(t));
         localOpt(I, t, deadline);
         return t;
+    }
+    // Stratégies "advanced" : adv0..adv8 (moteur Delaunay + 3-opt + recuit).
+    if (strategy.size() == 4 && strategy.compare(0, 3, "adv") == 0 &&
+        strategy[3] >= '0' && strategy[3] <= '8') {
+        return adv::solveAdvanced(I, strategy[3] - '0', seed, deadline);
     }
     // défaut : ILS (stratégie retenue pour CodinGame)
     return ils(I, rng, deadline, bestConstruction(I));
